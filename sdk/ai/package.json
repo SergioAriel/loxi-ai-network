@@ -1,0 +1,23 @@
+{
+  "name": "@loxi/ai-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node src/demo.mjs",
+    "start": "node src/local.mjs --mock",
+    "worker": "node src/worker.mjs"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.2.11",
+    "@langchain/langgraph": "^1.4.15",
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@phukon/duckduckgo-search": "^1.2.0",
+    "langchain": "^1.5.11",
+    "ws": "^8.21.3"
+  }
+}

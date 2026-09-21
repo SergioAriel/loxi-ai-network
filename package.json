@@ -1,0 +1,19 @@
+{
+  "name": "loxi-ai-network",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "sdk/ai",
+    "sdk/ai-ui"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @loxi/ai-ui",
+    "build:grid": "cargo build --manifest-path protocol/Cargo.toml -p loxi-orchestrator",
+    "test": "npm run test:rust && npm run test:ai",
+    "test:rust": "cargo test --manifest-path protocol/Cargo.toml",
+    "test:ai": "npm run build:grid && npm test --workspace @loxi/ai-worker && npm run test:extension",
+    "test:extension": "node --test sdk/ai-extension/test/*.test.mjs",
+    "start": "bash scripts/ai-local.sh --ollama",
+    "start:mock": "bash scripts/ai-local.sh --mock"
+  }
+}

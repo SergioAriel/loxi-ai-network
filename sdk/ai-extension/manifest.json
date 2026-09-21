@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Loxi AI Worker",
+  "version": "0.1.0",
+  "description": "Aporta tu Ollama local como agente de la red Loxi AI. Funciona sin pestañas abiertas.",
+  "permissions": ["offscreen", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1:11434/*", "http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Loxi AI Worker"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src ws: wss: http: https:;"
+  }
+}

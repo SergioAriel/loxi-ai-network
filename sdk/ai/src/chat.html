@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Loxi AI</title>
+<style>
+body{font:16px system-ui;max-width:860px;margin:40px auto;padding:0 20px;background:#101622;color:#e8edf5}
+input,textarea,button,select{font:inherit;padding:12px;border-radius:8px;border:1px solid #485367;background:#192334;color:inherit}
+textarea{width:100%;box-sizing:border-box;margin:16px 0}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#192334;padding:20px;border-radius:8px;min-height:80px}
+small{color:#adb9cd}.controls{display:flex;gap:16px;flex-wrap:wrap}.controls label{display:flex;flex-direction:column;gap:6px}
+#steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:20px 0}
+details{background:#192334;border:1px solid #485367;border-radius:8px;padding:14px}summary{cursor:pointer}details pre{padding:0;min-height:0;font-size:14px}.worker{display:block;margin-top:8px;font-size:12px}
+</style>
+<h1>Loxi AI</h1>
+<p>Enviá un pedido: el modelo puede resolverlo o delegar tareas en la red.</p>
+<div class="controls"><label>Modo<select id="mode"><option value="mission">Delegación por el modelo</option><option value="chat">Respuesta directa</option></select></label><label>Delegación<select id="delegation"><option value="auto">Automática</option><option value="tools">Herramientas</option><option value="json">JSON estructurado</option></select></label><label>Modelo<input id="model" value="mock-local"></label></div>
+<p><small>El modelo decide si responder o crear agentes, define sus objetivos y elige entre los modelos disponibles. Con un solo proveedor, las tareas se ejecutan en secuencia.</small></p>
+<p><small id="providers" role="status">Consultando modelos…</small></p>
+<textarea id="prompt" rows="5" placeholder="Ejemplo: quiero lanzar una app para que vecinos compartan herramientas. Analizá la propuesta."></textarea>
+<button id="send">Enviar</button> <button id="cancel" disabled>Cancelar</button>
+<p><small id="status" role="status" aria-live="polite">Listo</small></p>
+<div id="steps"></div><h2>Respuesta</h2><pre id="result" aria-live="polite"></pre>
+<script>
+const el=id=>document.getElementById(id);let controller;const cards=new Map();
+const labels={queued:'En espera',assigned:'Trabajando',completed:'Completado',failed:'Falló',cancelled:'Cancelado'};
+let firstCatalog=true, catalogPending=false;
+async function refreshProviders(){
+ if(catalogPending)return;catalogPending=true;
+ try{const response=await fetch('/ai/models');if(!response.ok)throw Error('Catálogo no disponible');const data=await response.json();
+  if(firstCatalog&&data.models.length){el('model').value=data.models[0];firstCatalog=false;}
+  el('providers').textContent=data.models.length+' modelo'+(data.models.length===1?'':'s')+' disponible'+(data.models.length===1?'':'s')+': '+data.models.join(', ')+'.';
+ }catch{el('providers').textContent='No se pudo consultar el catálogo de modelos';}finally{catalogPending=false;}
+}
+refreshProviders();setInterval(refreshProviders,5000);
+
+function handle(event){
+ if(event.type==='mission_phase'){
+  const phases={planning:'El principal prepara el trabajo',executing:'Ejecutando agentes en Loxi',synthesis:'El principal recibe resultados y prepara la respuesta'};if(phases[event.phase])el('status').textContent=phases[event.phase];
+ }else if(event.type==='agent_started'){
+  el('status').textContent='Agente creado · '+event.objective;
+ }else if(event.type==='agent_reused'){
+  el('status').textContent='Reutilizando un resultado ya recibido; el principal preparará la respuesta';
+ }else if(event.type==='agent_finished'){
+  const card=cards.get(event.step_id);if(card){card.summary.textContent=card.name+' · '+(event.status==='failed'?'Falló; el error vuelve al principal':event.status==='cancelled'?'Cancelado':'Respuesta recibida');if(event.error)card.output.textContent=event.error;}
+ }else if(event.type==='mission_started'){
+  el('status').textContent='Misión iniciada · '+(event.mode==='tools'?'herramientas':'JSON estructurado');
+ }else if(event.type==='protocol_changed'){
+  el('status').textContent='Reintentando con JSON estructurado';
+ }else if(event.type==='delegation_rejected'){
+  const card=cards.get(event.step_id);if(card){card.summary.textContent=card.name+' · Solicitud rechazada';const note=document.createElement('p');note.textContent='Motivo: '+event.error+(event.retry?' · Se pedirá una corrección.':' · Sin más reintentos.');card.output.before(note);}
+  el('status').textContent='Delegación rechazada'+(event.retry?' · Solicitando corrección':'');
+ }else if(event.type==='results_returned'){
+  for(const id of event.step_ids){const card=cards.get(id);if(card&&!card.summary.textContent.includes('Falló'))card.summary.textContent=card.name+' · Resultado enviado al principal';}
+  el('status').textContent='Resultados entregados · El principal continuará';
+ }else if(event.type==='step_created'){
+  const card=document.createElement('details'),summary=document.createElement('summary'),worker=document.createElement('small'),output=document.createElement('pre');summary.textContent=event.name+' · En espera';worker.className='worker';worker.textContent='Modelo: '+event.model;card.append(summary,worker);if(event.context){const context=document.createElement('pre');context.textContent='Contexto enviado al agente:\n'+JSON.stringify(event.context,null,2);card.append(context);}card.append(output);el('steps').append(card);cards.set(event.step_id,{summary,worker,output,name:event.name,model:event.model});
+ }else if(event.type==='subtask'){
+  const card=cards.get(event.step_id);if(!card)return;
+  if(event.status==='delta')card.output.textContent+=event.text;
+  else card.summary.textContent=card.name+' · '+(labels[event.status]||event.status);
+  if(event.worker_id)card.provider=event.worker_id;
+  if(event.status==='assigned')card.started=new Date();
+  if(['completed','failed','cancelled'].includes(event.status))card.ended=new Date();
+  card.worker.textContent='Modelo: '+card.model+(card.provider?' · Proveedor: '+card.provider:'')+(card.started?' · Asignada '+card.started.toLocaleTimeString():'')+(card.ended?' · Terminó '+card.ended.toLocaleTimeString():'');
+  if(event.error)card.output.textContent=event.error;
+  if(event.status==='completed'&&event.tool_calls?.length){const calls=document.createElement('pre');calls.textContent='Agentes solicitados por el principal:\n'+JSON.stringify(event.tool_calls,null,2);card.output.after(calls);}
+ }else if(event.type==='delta')el('result').textContent+=event.text;
+ else if(event.type==='mission_completed'){el('status').textContent='Misión completada · '+cards.size+' tareas';if(!el('result').textContent)el('result').textContent=event.text;}
+ else if(event.type==='mission_failed'||event.type==='mission_cancelled')el('status').textContent=event.error||'Misión interrumpida';
+ else el('status').textContent=event.error||labels[event.type]||event.type;
+}
+el('cancel').onclick=()=>controller?.abort();
+el('send').onclick=async()=>{
+ if(!el('prompt').value.trim()){el('status').textContent='Escribí un pedido para comenzar.';return;}
+ controller=new AbortController();el('send').disabled=true;el('cancel').disabled=false;el('mode').disabled=true;el('result').textContent='';el('steps').replaceChildren();cards.clear();el('status').textContent='Enviando…';
+ try{
+  const response=await fetch(el('mode').value==='mission'?'/ai/missions':'/ai/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:el('model').value,messages:[{role:'user',content:el('prompt').value}],max_output_tokens:128,delegation_mode:el('delegation').value}),signal:controller.signal});
+  if(!response.ok)throw Error(await response.text());
+  const reader=response.body.getReader(),decoder=new TextDecoder();let pending='';
+  while(true){const {value,done}=await reader.read();if(done)break;pending+=decoder.decode(value,{stream:true});let end;while((end=pending.indexOf('\n'))>=0){const line=pending.slice(0,end);pending=pending.slice(end+1);if(line.trim())handle(JSON.parse(line));}}
+ }catch(error){el('status').textContent=error.name==='AbortError'?'Cancelado':error.message;if(error.name==='AbortError')for(const card of cards.values())if(!card.summary.textContent.includes('Completado'))card.summary.textContent=card.name+' · Cancelado';}
+ finally{el('send').disabled=false;el('cancel').disabled=true;el('mode').disabled=false;}
+};
+</script>
+</html>
