@@ -1,63 +1,194 @@
 # Loxi AI Network
 
-Red distribuida de agentes de IA construida sobre el protocolo y el scheduler de Loxi. Un Architect recibe una misión, distribuye subtareas entre modelos ofrecidos por workers conectados y reúne los resultados en el agente principal.
+**Distributed execution infrastructure for AI agents.**
 
-Este repositorio contiene únicamente la infraestructura general de Loxi necesaria para IA. No incluye rutas, mapas, matrices, particionadores ni otros componentes del dominio logístico.
+Loxi AI Network is an experimental runtime for executing AI workloads across independent machines, models, and capabilities.
 
-## Componentes
+Its core separation is:
 
-- `protocol/crates/loxi-core`: mensajes, requisitos y selección básica de nodos.
-- `protocol/crates/loxi-orchestrator`: registro, scheduler, leases, tickets y relay WebSocket.
-- `protocol/crates/loxi-architect-sdk`: servidor genérico para Architects.
-- `sdk/ai`: Architect, workers, Ollama, LangGraph y herramientas web.
-- `sdk/ai-ui`: interfaz React/TypeScript.
-- `sdk/ai-extension`: extensión MV3 que ofrece el Ollama de otra computadora.
+```text
+Agent ≠ Model ≠ Worker ≠ Machine
+```
 
-## Requisitos
+Agent orchestration decides **what work should happen**. Loxi provides the execution layer that discovers eligible workers, reserves capacity, dispatches work, and returns results to the originating workflow.
 
-- Rust estable y Cargo.
-- Node.js 20.3 o superior.
-- Ollama para ejecutar modelos reales.
+The project is currently a working proof of concept focused on local-first, multi-machine AI execution.
 
-## Instalación
+## Why
+
+Agent frameworks can express planning, delegation, tool use, parallel steps, and synthesis, but logical parallelism does not necessarily mean physical parallelism. Multiple agents may still compete for the same model process, GPU, machine, or provider.
+
+Loxi separates workflow logic from physical execution:
+
+```text
+                 Agent workflow
+                       │
+                work + requirements
+                       │
+                       ▼
+                ┌─────────────┐
+                │  Loxi Grid  │
+                │             │
+                │ discovery   │
+                │ scheduling  │
+                │ leases      │
+                └──────┬──────┘
+                       │
+          ┌────────────┼────────────┐
+          ▼            ▼            ▼
+      Worker A      Worker B     Worker C
+      local LLM     local LLM    tool / MCP
+      Machine A     Machine B    Machine C
+```
+
+This allows the same agent workflow to use heterogeneous compute and capabilities without hard-coding physical machines into the graph.
+
+Distribution is not assumed to be better for every workload. One of the project's goals is to measure when multiple workers provide a practical advantage over a simpler single-resource execution path.
+
+## What works today
+
+The current implementation includes:
+
+- a Rust scheduler and orchestration protocol;
+- worker registration and capability discovery;
+- task eligibility, capacity reservation, leases, and signed task tickets;
+- local and remote Ollama-backed workers;
+- a LangChain `LoxiChatModel` adapter;
+- a LangGraph principal → agents → principal workflow;
+- model-directed child delegation with no predefined specialist roles;
+- native tool-calling and structured-JSON execution paths;
+- bounded parallel child execution;
+- explicit child-context selection and isolation;
+- distributed `web.search` and MCP-backed `web.fetch` workers;
+- cancellation and partial-failure handling;
+- execution receipts with queue time, TTFT, duration, token usage, model, worker, finish reason, and status;
+- an NDJSON mission trace;
+- a React/TypeScript UI;
+- a Chrome/Edge MV3 worker extension for exposing another machine's local Ollama runtime;
+- automated Node.js and Rust tests using the real Rust grid with mock inference workers.
+
+For the design and execution model, see [Architecture](docs/ARCHITECTURE.md).  
+For protocols, limits, workers, testing, and operational details, see [Implementation](docs/IMPLEMENTATION.md).
+
+## Quick start
+
+### Requirements
+
+- Node.js 20.3+
+- Rust stable + Cargo
+- Ollama for real model execution
+
+Install dependencies and build the grid:
 
 ```bash
-npm install
+npm ci
 cargo build --manifest-path protocol/Cargo.toml -p loxi-orchestrator
 ```
 
-## Desarrollo local
-
-Con dos workers simulados:
+Run with mock workers:
 
 ```bash
 npm run start:mock
 ```
 
-Con los modelos instalados en Ollama:
+Run with local Ollama models:
 
 ```bash
 npm start
 ```
 
-La interfaz queda disponible en `http://127.0.0.1:8090` y el Grid escucha en `ws://127.0.0.1:3007`.
+The UI is available at `http://127.0.0.1:8090`.  
+The local Grid listens on `ws://127.0.0.1:3007`.
 
-Para exponerlo por Tailscale:
-
-```bash
-bash scripts/ai-host.sh
-```
-
-## Verificación
+Run the project checks:
 
 ```bash
-cargo test --manifest-path protocol/Cargo.toml
 npm test
 npm run build
 ```
 
-## Extensión
+## Multi-machine execution
 
-Abrí `chrome://extensions`, activá el modo desarrollador y cargá `sdk/ai-extension` como extensión descomprimida. El Grid configurado en la extensión debe apuntar al anfitrión, por ejemplo `ws://100.x.y.z:3007`. Ollama se consulta en la computadora donde está instalada la extensión.
+A worker can run on another computer while keeping its Ollama instance local to that machine.
 
-La arquitectura y el protocolo específico de agentes están documentados en [`docs/AI_IMPLEMENTATION.md`](docs/AI_IMPLEMENTATION.md).
+On a trusted LAN or Tailscale network, start the host with a reachable address:
+
+```bash
+LOXI_AI_HOST=<reachable-host-address> bash scripts/ai-local.sh --ollama
+```
+
+Then run a worker from another machine:
+
+```bash
+cd sdk/ai
+npm ci
+
+LOXI_GRID_URL=ws://<host>:3007 \
+LOXI_WORKER_ID=ai-<name> \
+npm run worker
+```
+
+The remote worker advertises its capabilities, receives eligible leases, executes against its own local runtime, and streams results back to the Architect.
+
+> Current multi-machine operation is intended for trusted networks. Public-network worker identity, access policy, and encrypted transport are not implemented yet.
+
+## Runtime correctness and model quality
+
+Loxi is responsible for routing, scheduling, authorization, execution, correlation, and returning results.
+
+The selected model is responsible for the content of its inference output.
+
+```text
+correct distributed execution ≠ correct model answer
+```
+
+Infrastructure tests therefore validate execution behavior independently from factual accuracy or reasoning quality. Model/task quality belongs in explicit evaluation suites.
+
+## Current limitations
+
+This is an experimental runtime, not a production distributed-compute network.
+
+Current boundaries include:
+
+- mission and LangGraph state are primarily in memory;
+- Architect restart recovery is not yet fully durable;
+- public-network worker authentication and TLS are not implemented;
+- model offers are self-reported rather than cryptographically verified;
+- model metadata such as verified digests and configured context limits is incomplete;
+- persistent conversation history, files, and retrieval are not part of the current core;
+- child agents cannot recursively delegate;
+- workers do not form a permissionless marketplace;
+- billing and monetary settlement are not implemented.
+
+## Near-term direction
+
+The next phase focuses on validating and hardening the execution layer:
+
+1. **Distributed execution evaluation** — compare single-resource and multi-worker workloads with reproducible measurements.
+2. **Durable missions** — persist and reconcile `mission_id → step_id → task_id` across restarts.
+3. **Secure multi-machine execution** — authenticated workers, access policy, and encrypted transport.
+4. **Structured worker offers** — richer model, protocol, capacity, and resource metadata.
+5. **Reproducible demos and evals** — publish repeatable scenarios and both positive and negative results.
+
+## Project structure
+
+```text
+.
+├── protocol/
+│   └── crates/
+│       ├── loxi-core/
+│       ├── loxi-orchestrator/
+│       └── loxi-architect-sdk/
+├── sdk/
+│   ├── ai/
+│   ├── ai-ui/
+│   └── ai-extension/
+├── docs/
+│   ├── ARCHITECTURE.md
+│   └── IMPLEMENTATION.md
+└── scripts/
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
