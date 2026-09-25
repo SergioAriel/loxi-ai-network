@@ -63,7 +63,7 @@ The current implementation includes:
 - cancellation and partial-failure handling;
 - execution receipts with queue time, TTFT, duration, token usage, model, worker, finish reason, and status;
 - an NDJSON mission trace;
-- a React/TypeScript UI;
+- a Next.js/React/TypeScript UI deployable to Vercel;
 - a Chrome/Edge MV3 worker extension for exposing another machine's local Ollama runtime;
 - automated Node.js and Rust tests using the real Rust grid with mock inference workers.
 
@@ -106,6 +106,33 @@ Run the project checks:
 npm test
 npm run build
 ```
+
+## Frontend deployment
+
+The web UI lives in `sdk/ai-ui` and is built with Next.js. The repository
+includes `vercel.json`, so Vercel can deploy the frontend from the repository
+root with:
+
+- install command: `npm ci`
+- build command: `npm run build --workspace @loxi/ai-ui`
+- output directory: `sdk/ai-ui/out`
+
+For a hosted frontend, set:
+
+```bash
+NEXT_PUBLIC_LOXI_API_BASE=https://<loxi-architect-host>
+```
+
+On the Loxi Architect host, allow that frontend origin:
+
+```bash
+LOXI_AI_ALLOWED_ORIGINS=https://<your-project>.vercel.app \
+LOXI_AI_HOST=<reachable-host-address> \
+bash scripts/ai-local.sh --ollama
+```
+
+When `NEXT_PUBLIC_LOXI_API_BASE` is not set, the UI uses relative `/ai/*`
+requests. That keeps the local `http://127.0.0.1:8090` flow working.
 
 ## Multi-machine execution
 

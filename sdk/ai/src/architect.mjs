@@ -19,7 +19,7 @@ export function verifyTicket(token, publicKey, auctionId) {
 }
 
 export class AiArchitect {
-  constructor({ gridUrl, publicKey, port = 8090, host = '127.0.0.1', advertiseHost, timeoutMs = 95_000, recordsPath }) {
+  constructor({ gridUrl, publicKey, port = 8090, host = '127.0.0.1', advertiseHost, timeoutMs = 95_000, recordsPath, allowedOrigins } = {}) {
     Object.assign(this, { gridUrl, publicKey, port, host, timeoutMs, recordsPath });
     // Address announced to workers in LeaseAssignment. Defaults to the listen
     // host; set it to this machine's LAN/Tailscale address so workers on
@@ -30,6 +30,7 @@ export class AiArchitect {
     this.missions = new Set();
     this.catalogWaiters = [];
     this.recordWrite = Promise.resolve();
+    this.allowedOrigins = new Set(allowedOrigins || (process.env.LOXI_AI_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean));
   }
   async start() {
     this.grid = await connect(this.gridUrl);
@@ -226,22 +227,33 @@ export class AiArchitect {
   async handleHttp(req, res) {
     // Local browser access: no CORS and reject requests from another origin.
     const origin = req.headers.origin;
-    if (origin && origin !== `http://${req.headers.host}`) { res.writeHead(403); return res.end(); }
+    const sameOrigin = `http://${req.headers.host}`;
+    const corsHeaders = origin && origin !== sameOrigin && this.allowedOrigins.has(origin)
+      ? { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Headers': 'content-type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Vary': 'Origin' }
+      : {};
+    if (origin && origin !== sameOrigin && !this.allowedOrigins.has(origin)) { res.writeHead(403); return res.end(); }
+    if (req.method === 'OPTIONS') { res.writeHead(204, corsHeaders); return res.end(); }
     if (req.method === 'GET' && req.url === '/legacy') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders });
       return res.end(await readFile(new URL('./chat.html', import.meta.url)));
     }
-    if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/assets/'))) {
-      const relative = req.url === '/' ? 'index.html' : req.url.slice(1);
-      if (!/^(index\.html|assets\/[a-zA-Z0-9._-]+)$/.test(relative)) { res.writeHead(404); return res.end(); }
+    if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/_next/') || req.url.startsWith('/assets/'))) {
+      const pathname = new URL(req.url, 'http://localhost').pathname;
+      const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
+      if (!/^(index\.html|_next\/static\/[a-zA-Z0-9._/-]+|assets\/[a-zA-Z0-9._/-]+)$/.test(relative)) { res.writeHead(404); return res.end(); }
       try {
         const body = await readFile(new URL(`../../ai-ui/dist/${relative}`, import.meta.url));
-        const type = relative.endsWith('.js') ? 'text/javascript; charset=utf-8' : relative.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8';
-        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': relative === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable' });
+        const type = relative.endsWith('.js') ? 'text/javascript; charset=utf-8'
+          : relative.endsWith('.css') ? 'text/css; charset=utf-8'
+          : relative.endsWith('.woff2') ? 'font/woff2'
+          : relative.endsWith('.svg') ? 'image/svg+xml'
+          : relative.endsWith('.png') ? 'image/png'
+          : 'text/html; charset=utf-8';
+        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': relative === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable', ...corsHeaders });
         return res.end(body);
       } catch {
         if (req.url !== '/') { res.writeHead(404); return res.end(); }
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders });
         return res.end(await readFile(new URL('./chat.html', import.meta.url)));
       }
     }
@@ -249,7 +261,7 @@ export class AiArchitect {
       const nodes = await this.getNodes();
       // The browser only needs the aggregate product catalogue. Node ids,
       // Capabilities and worker offers are private scheduler state.
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(200, { 'Content-Type': 'application/json', ...corsHeaders });
       const catalog = this.catalogFromNodes(nodes);
       return res.end(JSON.stringify({ models: catalog.map(model => model.id), catalog }));
     }
@@ -257,11 +269,11 @@ export class AiArchitect {
       const url = new URL(req.url, 'http://localhost');
       const requested = Number(url.searchParams.get('limit') || 50);
       const limit = Number.isInteger(requested) ? Math.min(Math.max(requested, 1), 200) : 50;
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders });
       return res.end(JSON.stringify({ executions: await this.recentExecutions(limit) }));
     }
     if (req.method === 'GET' && req.url === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ domain: 'ai', orchestrator: 'langgraph', active_tasks: this.tasks.size, active_missions: this.missions.size }));
+      res.writeHead(200, { 'Content-Type': 'application/json', ...corsHeaders }); return res.end(JSON.stringify({ domain: 'ai', orchestrator: 'langgraph', active_tasks: this.tasks.size, active_missions: this.missions.size }));
     }
     if (req.method !== 'POST' || !['/ai/chat', '/ai/missions'].includes(req.url)) { res.writeHead(404); return res.end(); }
     let bytes = 0; const chunks = [];
@@ -289,7 +301,7 @@ export class AiArchitect {
       const controller = new AbortController();
       this.missions.add(controller);
       const timer = setTimeout(() => controller.abort(new Error('Mission timed out')), 180_000);
-      res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', ...corsHeaders });
       const close = () => controller.abort(new Error('Client disconnected'));
       res.on('close', close);
       try {
@@ -307,7 +319,7 @@ export class AiArchitect {
       response: res, done: false, text: '', queuedAt: Date.now() };
     task.requirement = chatRequirement(task.id, input.model);
     this.tasks.set(task.id, task);
-    res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', ...corsHeaders });
     this.event(task, { type: 'queued' });
     task.timer = setTimeout(() => this.cancel(task, 'Request timed out'), this.timeoutMs);
     res.on('close', () => { if (!task.done) this.cancel(task, 'Client disconnected'); });

@@ -1,0 +1,5 @@
+{
+  "buildCommand": "npm run build --workspace @loxi/ai-ui",
+  "installCommand": "npm ci",
+  "outputDirectory": "sdk/ai-ui/out"
+}

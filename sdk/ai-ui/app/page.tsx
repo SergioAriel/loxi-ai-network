@@ -1,11 +1,11 @@
+'use client';
+
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { createRoot } from 'react-dom/client';
 import {
   AssistantRuntimeProvider, ComposerPrimitive, MessagePartPrimitive,
   MessagePrimitive, ThreadPrimitive, useExternalStoreRuntime,
 } from '@assistant-ui/react';
 import { Bot, Boxes, Check, ChevronDown, CircleStop, RefreshCw, Send, Sparkles, User, Wifi } from 'lucide-react';
-import './styles.css';
 
 type Role = 'user' | 'assistant';
 type UiMessage = { id: string; role: Role; text: string };
@@ -16,6 +16,8 @@ type Trace = { state: string; phase: string; steps: Step[]; protocol?: string };
 
 const initialTrace: Trace = { state: 'idle', phase: '', steps: [] };
 const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+const apiBase = (process.env.NEXT_PUBLIC_LOXI_API_BASE || '').replace(/\/$/, '');
+const apiUrl = (path: string) => `${apiBase}${path}`;
 
 function textFromContent(content: readonly any[]) {
   return content.filter(p => p.type === 'text').map(p => p.text).join('\n');
@@ -81,7 +83,7 @@ function LoxiApp() {
 
   const refresh = useCallback(async () => {
     try {
-      const r = await fetch('/ai/models');
+      const r = await fetch(apiUrl('/ai/models'));
       if (!r.ok) throw new Error();
       const data = await r.json();
       const models: string[] = data.models || [];
@@ -106,7 +108,7 @@ function LoxiApp() {
     setRunning(true);
     abort.current = new AbortController();
     try {
-      const response = await fetch(agentsEnabled ? '/ai/missions' : '/ai/chat', {
+      const response = await fetch(apiUrl(agentsEnabled ? '/ai/missions' : '/ai/chat'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: abort.current.signal,
         body: JSON.stringify({ model, messages: history, max_output_tokens: 1024, delegation_mode: 'auto',
           allowed_models: agentPolicy === 'auto' ? catalog.map(item => item.id) : allowedModels,
@@ -225,4 +227,6 @@ function ExecutionReceipt({ receipt }: { receipt: Receipt }) {
   </div></div>;
 }
 
-createRoot(document.getElementById('root')!).render(<React.StrictMode><LoxiApp/></React.StrictMode>);
+export default function Page() {
+  return <LoxiApp/>;
+}
