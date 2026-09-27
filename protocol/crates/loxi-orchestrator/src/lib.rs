@@ -241,6 +241,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
 
     let mut current_node_id: Option<String> = None;
     let mut _current_authority_id: Option<String> = None;
+    let mut authenticated: Option<auth::AccessClaims> = None;
 
     while let Some(msg) = stream.next().await {
         let msg = match msg {
@@ -257,19 +258,87 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
             }
 
             if let Ok(loxi_msg) = serde_json::from_str::<LoxiMessage>(&text) {
+                if !matches!(&loxi_msg, LoxiMessage::Authenticate { .. })
+                    && authenticated.is_none()
+                {
+                    let json = serde_json::to_string(&LoxiMessage::Error(
+                        "Authentication required".to_string(),
+                    ))
+                    .unwrap();
+                    let _ = tx.send(WsMessage::Text(json)).await;
+                    break;
+                }
                 match loxi_msg {
+                    LoxiMessage::Authenticate { token } => {
+                        if authenticated.is_some() {
+                            continue;
+                        }
+                        match key_manager.verify_access_token(&token) {
+                            Ok(claims)
+                                if claims.pool == "public"
+                                    && matches!(claims.role.as_str(), "worker" | "authority") =>
+                            {
+                                let response = LoxiMessage::Authenticated {
+                                    subject: claims.sub.clone(),
+                                    role: claims.role.clone(),
+                                    pool: claims.pool.clone(),
+                                };
+                                authenticated = Some(claims);
+                                if let Ok(json) = serde_json::to_string(&response) {
+                                    let _ = tx.send(WsMessage::Text(json)).await;
+                                }
+                            }
+                            _ => {
+                                let json = serde_json::to_string(&LoxiMessage::Error(
+                                    "Invalid or expired access token".to_string(),
+                                ))
+                                .unwrap();
+                                let _ = tx.send(WsMessage::Text(json)).await;
+                                break;
+                            }
+                        }
+                    }
                     LoxiMessage::RegisterNode(node_specs) => {
+                        let identity = authenticated.as_ref().unwrap();
+                        if identity.role != "worker" || identity.sub != node_specs.id {
+                            let json = serde_json::to_string(&LoxiMessage::Error(
+                                "Worker identity does not match token".to_string(),
+                            ))
+                            .unwrap();
+                            let _ = tx.send(WsMessage::Text(json)).await;
+                            break;
+                        }
                         let id = node_specs.id.clone();
-                        println!("✅ Node Registered: {} (RAM: {}MB)", id, node_specs.ram_mb);
+                        let is_refresh = current_node_id.as_deref() == Some(id.as_str());
+                        println!(
+                            "✅ Node {}: {} (RAM: {}MB)",
+                            if is_refresh { "Refreshed" } else { "Registered" },
+                            id,
+                            node_specs.ram_mb
+                        );
                         current_node_id = Some(id.clone());
 
                         // Register in Maps
                         nodes_map.insert(id.clone(), node_specs.clone());
                         peers_map.insert(id.clone(), tx.clone());
-                        node_count.fetch_add(1, Ordering::Relaxed);
+                        if !is_refresh {
+                            node_count.fetch_add(1, Ordering::Relaxed);
+                        }
 
                         // Add to Scheduler & Check for IMMEDIATE Pending Task (Queue Draining)
-                        let immediate_assignment = scheduler.lock().await.add_worker(node_specs);
+                        let immediate_assignment = {
+                            let mut sched = scheduler.lock().await;
+                            if is_refresh && sched.is_worker_busy(&id) {
+                                // The refreshed specs in nodes_map are picked up when this
+                                // worker finishes and is returned to the idle pool.
+                                None
+                            } else {
+                                if is_refresh {
+                                    sched.remove_worker(&id);
+                                }
+                                sched.add_worker(node_specs)
+                            }
+                        };
 
                         if let Some((
                             assignment,
@@ -320,6 +389,9 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         }
                     }
                     LoxiMessage::DiscoverNodes => {
+                        if authenticated.as_ref().unwrap().role != "authority" {
+                            continue;
+                        }
                         let snapshot =
                             nodes_map.iter().map(|entry| entry.value().clone()).collect();
                         if let Ok(json) = serde_json::to_string(&LoxiMessage::NodesFound(snapshot))
@@ -328,6 +400,10 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         }
                     }
                     LoxiMessage::RegisterAuthority(auth) => {
+                        let identity = authenticated.as_ref().unwrap();
+                        if identity.role != "authority" || identity.sub != auth.domain_id {
+                            continue;
+                        }
                         let id = auth.domain_id.clone();
                         println!(
                             "👑 Authority Registered: Domain={} at {}",
@@ -339,6 +415,10 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         authority_peers_map.insert(id, tx.clone());
                     }
                     LoxiMessage::RequestLease { domain_id, requirement, count: _count } => {
+                        let identity = authenticated.as_ref().unwrap();
+                        if identity.role != "authority" || identity.sub != domain_id {
+                            continue;
+                        }
                         let auction_id = requirement.id.clone();
 
                         // [NEW] Automatically register authority peer if not already set,
@@ -466,6 +546,10 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         }
                     }
                     LoxiMessage::SubmitSolution(solution) => {
+                        let identity = authenticated.as_ref().unwrap();
+                        if identity.role != "worker" || identity.sub != solution.worker_id {
+                            continue;
+                        }
                         // A result may only release the worker assigned on this connection.
                         if current_node_id.as_deref() != Some(solution.worker_id.as_str()) {
                             continue;
@@ -597,6 +681,9 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         });
                     }
                     LoxiMessage::NotifyOwner { owner_id, notify_type, payload, metadata } => {
+                        if authenticated.as_ref().unwrap().role != "authority" {
+                            continue;
+                        }
                         println!(
                             "📢 NotifyOwner relay requested for: {} (Type: {})",
                             owner_id, notify_type
@@ -643,6 +730,9 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         });
                     }
                     LoxiMessage::RevealRequest { auction_id, worker_id, destination } => {
+                        if authenticated.as_ref().unwrap().role != "authority" {
+                            continue;
+                        }
                         println!(
                             "🔓 Reveal Requested for {} -> Worker {}. Mode: {}",
                             auction_id, worker_id, destination
@@ -670,6 +760,10 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, ctx: ConnectionC
                         });
                     }
                     LoxiMessage::Signal { from_id, target_id, payload } => {
+                        let identity = authenticated.as_ref().unwrap();
+                        if identity.role != "worker" || identity.sub != from_id {
+                            continue;
+                        }
                         let peers_map = peers_map.clone();
                         tokio::spawn(async move {
                             if let Some(tx) = peers_map.get(&target_id).map(|p| p.value().clone()) {

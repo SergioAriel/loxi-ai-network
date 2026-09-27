@@ -1,0 +1,23 @@
+[Unit]
+Description=Loxi AI public Architect
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/loxi-ai-network
+Environment="NODE_ENV=production"
+Environment="PATH=/home/ubuntu/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+Environment="LOXI_AI_LISTEN=127.0.0.1"
+Environment="LOXI_BIND_ADDRESS=127.0.0.1"
+Environment="LOXI_AI_ALLOWED_ORIGINS=https://loxi-ui.example.com"
+Environment="LOXI_AI_PUBLIC_BASE_URL=https://loxi.example.com"
+ExecStart=/usr/bin/node /home/ubuntu/loxi-ai-network/sdk/ai/src/local.mjs --architect-only
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

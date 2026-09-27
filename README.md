@@ -52,7 +52,7 @@ The current implementation includes:
 - a Rust scheduler and orchestration protocol;
 - worker registration and capability discovery;
 - task eligibility, capacity reservation, leases, and signed task tickets;
-- local and remote Ollama-backed workers;
+- local and remote Ollama- and WebLLM-backed workers;
 - a LangChain `LoxiChatModel` adapter;
 - a LangGraph principal → agents → principal workflow;
 - model-directed child delegation with no predefined specialist roles;
@@ -64,7 +64,7 @@ The current implementation includes:
 - execution receipts with queue time, TTFT, duration, token usage, model, worker, finish reason, and status;
 - an NDJSON mission trace;
 - a Next.js/React/TypeScript UI deployable to Vercel;
-- a Chrome/Edge MV3 worker extension for exposing another machine's local Ollama runtime;
+- a Chrome/Edge MV3 extension for private Ollama/WebLLM inference and optional network participation;
 - automated Node.js and Rust tests using the real Rust grid with mock inference workers.
 
 For the design and execution model, see [Architecture](docs/ARCHITECTURE.md).  
@@ -91,14 +91,44 @@ Run with mock workers:
 npm run start:mock
 ```
 
-Run with local Ollama models:
+Run only the public Architect and wait for authenticated extension workers:
+
+```bash
+npm run start:architect
+```
+
+Run the normal local UI and Architect without publishing this computer's Ollama:
 
 ```bash
 npm start
 ```
 
+For an explicit development-only standalone Ollama worker, run:
+
+```bash
+npm run start:standalone-worker
+```
+
 The UI is available at `http://127.0.0.1:8090`.  
 The local Grid listens on `ws://127.0.0.1:3007`.
+
+The UI separates execution mode from principal origin:
+
+- **Local private + local principal**: the page uses Ollama or WebLLM through the
+  extension without contacting Architect, Orchestrator, Oracle, or the public pool.
+- **Loxi network + local principal**: Ollama or WebLLM decides locally whether to
+  delegate bounded independent subtasks to network agents, then synthesizes their
+  results locally. The local model is not contributed to the public pool.
+- **Loxi network + network principal**: a selected external model acts as the
+  principal and may delegate through the public Architect/Orchestrator.
+
+Contributing local Ollama or cached WebLLM capacity is a separate, independent,
+opt-in choice controlled from the web UI. The extension popup only connects or
+disconnects the worker.
+
+The frontend is organized into Chat, Local models, External agents, and Settings.
+The External agents screen uses the aggregate public model catalogue; it does not
+expose private worker identities or topology.
 
 Run the project checks:
 
@@ -127,9 +157,14 @@ On the Loxi Architect host, allow that frontend origin:
 
 ```bash
 LOXI_AI_ALLOWED_ORIGINS=https://<your-project>.vercel.app \
-LOXI_AI_HOST=<reachable-host-address> \
-bash scripts/ai-local.sh --ollama
+LOXI_AI_PUBLIC_BASE_URL=https://<loxi-architect-host> \
+bash scripts/ai-local.sh --architect-only
 ```
+
+The TLS reverse proxy must send `/ai/grid` WebSocket traffic to the grid on
+`127.0.0.1:3007` and all other traffic to the Architect on `127.0.0.1:8090`.
+Ports 3007 and 8090 stay private; end users only connect over port 443.
+Templates for Caddy and systemd are available in `deploy/`.
 
 When `NEXT_PUBLIC_LOXI_API_BASE` is not set, the UI uses relative `/ai/*`
 requests. That keeps the local `http://127.0.0.1:8090` flow working.
@@ -150,14 +185,23 @@ Then run a worker from another machine:
 cd sdk/ai
 npm ci
 
-LOXI_GRID_URL=ws://<host>:3007 \
+LOXI_GRID_URL=wss://<host>/ai/grid \
+LOXI_WORKER_TOKEN=<token-returned-by-POST-/ai/workers/enroll> \
 LOXI_WORKER_ID=ai-<name> \
 npm run worker
 ```
 
+The browser extension performs that enrollment automatically. A standalone
+Node worker must first call `POST https://<host>/ai/workers/enroll` with
+`{"worker_id":"ai-<name>"}` and use the returned `worker_token`.
+
 The remote worker advertises its capabilities, receives eligible leases, executes against its own local runtime, and streams results back to the Architect.
 
-> Current multi-machine operation is intended for trusted networks. Public-network worker identity, access policy, and encrypted transport are not implemented yet.
+For the public proof of value, the extension enrolls over HTTPS, receives a
+short-lived signed worker token, and authenticates before registration over WSS.
+The public pool is intentionally limited and must only receive non-confidential
+tasks. Accounts, private pools, revocation lists, durable rate limits, and billing
+are not implemented yet.
 
 ## Runtime correctness and model quality
 
@@ -179,7 +223,7 @@ Current boundaries include:
 
 - mission and LangGraph state are primarily in memory;
 - Architect restart recovery is not yet fully durable;
-- public-network worker authentication and TLS are not implemented;
+- public enrollment and limits are in-memory and reset when the Architect restarts;
 - model offers are self-reported rather than cryptographically verified;
 - model metadata such as verified digests and configured context limits is incomplete;
 - persistent conversation history, files, and retrieval are not part of the current core;

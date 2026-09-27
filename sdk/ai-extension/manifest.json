@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Loxi AI Worker",
-  "version": "0.1.0",
-  "description": "Aporta tu Ollama local como agente de la red Loxi AI. Funciona sin pestañas abiertas.",
-  "permissions": ["offscreen", "storage", "alarms"],
-  "host_permissions": ["http://127.0.0.1:11434/*", "http://*/*", "https://*/*"],
+  "version": "0.4.0",
+  "description": "Usá Ollama o WebLLM de forma privada y, si querés, aportalos como agentes a la red Loxi AI.",
+  "permissions": ["offscreen", "storage", "alarms", "declarativeNetRequestWithHostAccess"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://157-151-234-178.sslip.io/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -12,7 +16,17 @@
     "default_popup": "popup.html",
     "default_title": "Loxi AI Worker"
   },
+  "content_scripts": [{
+    "matches": [
+      "http://127.0.0.1/*",
+      "http://localhost/*",
+      "https://loxi-ai-network-ai-ui.vercel.app/*",
+      "https://157-151-234-178.sslip.io/*"
+    ],
+    "js": ["presence.js"],
+    "run_at": "document_start"
+  }],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; connect-src ws: wss: http: https:;"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src ws: wss: http: https:;"
   }
 }

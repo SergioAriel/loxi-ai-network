@@ -6,6 +6,7 @@
   p.sub { margin: 0 0 12px; color: #adb9cd; font-size: 12px; }
   label { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; font-size: 12px; color: #adb9cd; }
   input { font: inherit; padding: 8px; border-radius: 8px; border: 1px solid #485367; background: #192334; color: inherit; }
+  .test { margin-top: 4px; width: 100%; background: #1b293b; }
   .row { display: flex; gap: 8px; margin-top: 12px; }
   button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid #485367; background: #274b73; color: #fff; cursor: pointer; flex: 1; }
   button:disabled { opacity: .5; cursor: default; }
@@ -16,17 +17,20 @@
   #detail { font-size: 12px; color: #adb9cd; margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 <h1>Loxi AI Worker</h1>
-<p class="sub">Tu Ollama como agente de la red. Sin pestañas.</p>
-<label>Grid del anfitrión
-  <input id="gridUrl" placeholder="ws://100.x.y.z:3007" spellcheck="false">
-</label>
-<label>Worker ID
+<p class="sub">Usá tus modelos locales en privado o compartilos voluntariamente con la red.</p>
+<label>Nombre de este worker
   <input id="workerId" placeholder="ai-nombre" spellcheck="false">
 </label>
+<label>URL local de Ollama
+  <input id="ollamaUrl" value="http://127.0.0.1:11434" placeholder="http://127.0.0.1:11434" spellcheck="false">
+</label>
+<button id="testOllama" class="test">Detectar Ollama</button>
+<p class="sub">Elegí qué modelos aportar desde la pantalla “Modelos locales” de Loxi.</p>
 <div class="row">
-  <button id="connect">Conectar</button>
-  <button id="disconnect" class="secondary">Desconectar</button>
+  <button id="connect">Aportar a la red</button>
+  <button id="disconnect" class="secondary">Dejar de compartir</button>
 </div>
 <div id="status"><span class="dot idle"></span><span id="statusText">Iniciando…</span></div>
 <div id="detail"></div>
+<script src="./config.js"></script>
 <script src="./popup.js"></script>

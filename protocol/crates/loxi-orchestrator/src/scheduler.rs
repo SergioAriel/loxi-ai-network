@@ -21,6 +21,22 @@ fn trusted_partners() -> &'static [String] {
     })
 }
 
+fn worker_is_eligible(
+    id: &str,
+    ram_mb: u64,
+    thread_count: u32,
+    is_webgpu_enabled: bool,
+    capabilities: &[String],
+    req: &TaskRequirement,
+) -> bool {
+    let excluded = req
+        .metadata
+        .iter()
+        .any(|(key, value)| key == "exclude_worker_id" && value == id);
+    !excluded
+        && meets_requirements(ram_mb, thread_count, is_webgpu_enabled, capabilities, req)
+}
+
 // --- Worker Node (Heap Item) ---
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct WorkerNode {
@@ -161,7 +177,8 @@ impl Scheduler {
 
         // PASS 1: Prefer Affinity Match (Optimization)
         let affinity_match_idx = self.task_queue.iter().position(|(_id, req, _poster)| {
-            let eligible = meets_requirements(
+            let eligible = worker_is_eligible(
+                &specs.id,
                 specs.ram_mb,
                 specs.thread_count,
                 specs.is_webgpu_enabled,
@@ -181,7 +198,8 @@ impl Scheduler {
 
         // PASS 2: Fallback to Hardware Match (Dynamic Loading)
         let generic_match_idx = self.task_queue.iter().position(|(_id, req, _poster)| {
-            let eligible = meets_requirements(
+            let eligible = worker_is_eligible(
+                &specs.id,
                 specs.ram_mb,
                 specs.thread_count,
                 specs.is_webgpu_enabled,
@@ -247,7 +265,8 @@ impl Scheduler {
         if let Some(ref target_owner) = req.priority_for_owner {
             if trusted_partners().iter().any(|p| p == target_owner) {
                 if let Some(pos) = buffer.iter().position(|n| {
-                    let eligible = meets_requirements(
+                    let eligible = worker_is_eligible(
+                        &n.id,
                         n.ram_mb,
                         n.thread_count,
                         n.is_webgpu_enabled,
@@ -276,7 +295,8 @@ impl Scheduler {
             if let Some(pos) = buffer.iter().position(|n| {
                 inspected_nodes.push(format!("{{ID: {}, Aff: {:?}}}", n.id, n.affinity_hashes));
 
-                let eligible = meets_requirements(
+                let eligible = worker_is_eligible(
+                    &n.id,
                     n.ram_mb,
                     n.thread_count,
                     n.is_webgpu_enabled,
@@ -317,7 +337,8 @@ impl Scheduler {
             let mut best_idx = None;
 
             for (i, n) in buffer.iter().enumerate() {
-                let eligible = meets_requirements(
+                let eligible = worker_is_eligible(
+                    &n.id,
                     n.ram_mb,
                     n.thread_count,
                     n.is_webgpu_enabled,
@@ -358,6 +379,10 @@ impl Scheduler {
         self.busy_nodes.remove(worker_id);
         self.busy_timestamps.remove(worker_id);
         self.worker_to_auction.remove(worker_id)
+    }
+
+    pub fn is_worker_busy(&self, worker_id: &str) -> bool {
+        self.busy_nodes.contains_key(worker_id)
     }
 
     /// Remove queued work, or identify the reserved worker for cancellation.
@@ -456,6 +481,26 @@ mod tests {
         let mut complete = specs("complete", 2_000, 2, false, vec![]);
         complete.capabilities = vec!["ai.chat".into(), "model:test".into()];
         assert_eq!(sched.add_worker(complete).unwrap().0.node_id, "complete");
+    }
+
+    #[test]
+    fn excluded_worker_cannot_receive_the_clients_remote_task() {
+        let mut sched = Scheduler::new();
+        let mut own = specs("own-worker", 16_000, 8, false, vec![]);
+        own.capabilities = vec!["ai.chat".into(), "ai.model:test".into()];
+        let mut external = specs("external-worker", 8_000, 4, false, vec![]);
+        external.capabilities = own.capabilities.clone();
+        sched.add_worker(own);
+        sched.add_worker(external);
+
+        let mut task = req("remote-task", 0, 1, false, vec![]);
+        task.required_capabilities = vec!["ai.chat".into(), "ai.model:test".into()];
+        task.metadata.push(("exclude_worker_id".into(), "own-worker".into()));
+
+        assert_eq!(
+            sched.schedule_task("remote-task".into(), task, "client".into()).unwrap().node_id,
+            "external-worker"
+        );
     }
 
     #[test]

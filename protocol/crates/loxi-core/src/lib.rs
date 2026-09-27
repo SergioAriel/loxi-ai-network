@@ -110,6 +110,15 @@ pub struct Bid {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
+    // Every grid connection authenticates before it can register or schedule.
+    Authenticate {
+        token: String,
+    },
+    Authenticated {
+        subject: String,
+        role: String,
+        pool: String,
+    },
     // Phase 1: Registration & Discovery
     RegisterNode(NodeSpecs),
     RegisterAuthority(DomainAuthority),

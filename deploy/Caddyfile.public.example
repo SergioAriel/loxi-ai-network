@@ -1,0 +1,9 @@
+{
+    email admin@example.com
+}
+
+loxi.example.com {
+    @grid path /ai/grid
+    reverse_proxy @grid 127.0.0.1:3007
+    reverse_proxy 127.0.0.1:8090
+}

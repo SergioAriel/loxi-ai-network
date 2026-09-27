@@ -64,7 +64,7 @@ export async function runMission({ architect, input, offers, capabilities = [], 
     combined.throwIfAborted();
     emit({ type: 'step_created', mission_id: missionId, step_id: stepId, name, model: task.model,
       ...(task.context_trace ? { context: task.context_trace } : {}) });
-    return architect.executeTask(task, { signal: combined, missionId, stepId,
+    return architect.executeTask({ ...task, exclude_worker_id: input.exclude_worker_id }, { signal: combined, missionId, stepId,
       onEvent: event => emit({ ...event, type: 'subtask', status: event.type, mission_id: missionId, step_id: stepId }),
     });
   }
@@ -119,7 +119,7 @@ export async function runMission({ architect, input, offers, capabilities = [], 
     try { host = new URL(request.url).hostname; } catch {}
     emit({ type: 'step_created', mission_id: missionId, step_id: stepId, name: `Inspeccionar ${host}`, model: 'MCP Fetch', context: request });
     try {
-      const result = await architect.executeWebFetch(request, { signal: combined, missionId, stepId,
+      const result = await architect.executeWebFetch({ ...request, exclude_worker_id: input.exclude_worker_id }, { signal: combined, missionId, stepId,
         onEvent: event => emit({ ...event, type: 'subtask', status: event.type, mission_id: missionId, step_id: stepId }),
       });
       const record = { kind: 'web_fetch', step_id: stepId, url: request.url, status: 'completed', text: result.text,
@@ -143,7 +143,7 @@ export async function runMission({ architect, input, offers, capabilities = [], 
     const stepId = `search-${++searched}`;
     emit({ type: 'step_created', mission_id: missionId, step_id: stepId, name: `Buscar: ${request.query}`, model: 'DuckDuckGo', context: request });
     try {
-      const result = await architect.executeWebSearch(request, { signal: combined, missionId, stepId,
+      const result = await architect.executeWebSearch({ ...request, exclude_worker_id: input.exclude_worker_id }, { signal: combined, missionId, stepId,
         onEvent: event => emit({ ...event, type: 'subtask', status: event.type, mission_id: missionId, step_id: stepId }),
       });
       const record = { kind: 'web_search', step_id: stepId, query: request.query, status: 'completed', text: result.text,

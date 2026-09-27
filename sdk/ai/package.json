@@ -9,7 +9,8 @@
   "scripts": {
     "test": "node --test",
     "demo": "node src/demo.mjs",
-    "start": "node src/local.mjs --mock",
+    "start": "node src/local.mjs --architect-only",
+    "start:mock": "node src/local.mjs --mock",
     "worker": "node src/worker.mjs"
   },
   "dependencies": {

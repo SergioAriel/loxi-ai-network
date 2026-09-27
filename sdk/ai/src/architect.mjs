@@ -7,6 +7,9 @@ import { connect, send } from './grid.mjs';
 import { runMission } from '../orchestration/supervisor.mjs';
 import { webFetchRequirement } from '../web/mcp-fetch.mjs';
 import { webSearchRequirement } from '../web/web-search.mjs';
+import { bearerToken, PublicRateLimiter, signAccessToken, verifyAccessToken } from './public-auth.mjs';
+
+const WORKER_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$/;
 
 export function verifyTicket(token, publicKey, auctionId) {
   const parts = token.split('.');
@@ -19,8 +22,8 @@ export function verifyTicket(token, publicKey, auctionId) {
 }
 
 export class AiArchitect {
-  constructor({ gridUrl, publicKey, port = 8090, host = '127.0.0.1', advertiseHost, timeoutMs = 95_000, recordsPath, allowedOrigins } = {}) {
-    Object.assign(this, { gridUrl, publicKey, port, host, timeoutMs, recordsPath });
+  constructor({ gridUrl, gridToken, privateKey, publicKey, publicGridUrl, publicDataUrl, port = 8090, host = '127.0.0.1', advertiseHost, timeoutMs = 95_000, recordsPath, allowedOrigins, rateLimiter } = {}) {
+    Object.assign(this, { gridUrl, gridToken, privateKey, publicKey, publicGridUrl, publicDataUrl, port, host, timeoutMs, recordsPath });
     // Address announced to workers in LeaseAssignment. Defaults to the listen
     // host; set it to this machine's LAN/Tailscale address so workers on
     // another computer can open the data-plane connection back to us.
@@ -30,10 +33,11 @@ export class AiArchitect {
     this.missions = new Set();
     this.catalogWaiters = [];
     this.recordWrite = Promise.resolve();
+    this.rateLimiter = rateLimiter || new PublicRateLimiter();
     this.allowedOrigins = new Set(allowedOrigins || (process.env.LOXI_AI_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean));
   }
   async start() {
-    this.grid = await connect(this.gridUrl);
+    this.grid = await connect(this.gridUrl, { authToken: this.gridToken });
     this.grid.on('message', raw => {
       try {
         const message = JSON.parse(raw);
@@ -50,7 +54,7 @@ export class AiArchitect {
       for (const task of this.tasks.values()) this.finish(task, { type: 'failed', error: 'Grid disconnected' });
     });
     this.http = createServer((req, res) => this.handleHttp(req, res).catch(error => {
-      if (!res.headersSent) res.writeHead(400, { 'Content-Type': 'application/json' });
+      if (!res.headersSent) res.writeHead(error.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: error.message }));
     }));
     this.ws = new WebSocketServer({ server: this.http, path: '/ai/data', maxPayload: 1_048_576 });
@@ -92,7 +96,8 @@ export class AiArchitect {
     });
     await new Promise(resolve => this.http.listen(this.port, this.host, resolve));
     this.port = this.http.address().port;
-    send(this.grid, { RegisterAuthority: { domain_id: 'ai', authority_address: `ws://${this.advertiseHost}:${this.port}/ai/data` } });
+    const dataUrl = this.publicDataUrl || `ws://${this.advertiseHost}:${this.port}/ai/data`;
+    send(this.grid, { RegisterAuthority: { domain_id: 'ai', authority_address: dataUrl } });
     return this;
   }
   event(task, event) {
@@ -119,10 +124,10 @@ export class AiArchitect {
     })));
   }
   async getOffers() { return this.offersFromNodes(await this.getNodes()); }
-  catalogFromNodes(nodes) {
+  catalogFromNodes(nodes, excludedWorkerId = null) {
     const busy = new Set([...this.tasks.values()].map(task => task.workerId).filter(Boolean));
     const grouped = new Map();
-    for (const offer of this.offersFromNodes(nodes)) {
+    for (const offer of this.offersFromNodes(nodes).filter(offer => offer.worker_id !== excludedWorkerId)) {
       const entry = grouped.get(offer.model) || { id: offer.model, providers: new Set(), available: new Set(), tools: false, structured: false };
       entry.providers.add(offer.worker_id);
       if (!busy.has(offer.worker_id)) entry.available.add(offer.worker_id);
@@ -193,6 +198,7 @@ export class AiArchitect {
         if (input.format) requirement.required_capabilities.push(`ai.json:${input.model}`);
       }
       if (missionId) requirement.metadata.push(['mission_id', missionId], ['step_id', stepId]);
+      if (input.exclude_worker_id) requirement.metadata.push(['exclude_worker_id', input.exclude_worker_id]);
       task.requirement = requirement;
       const abort = () => this.cancel(task, 'Mission cancelled');
       this.tasks.set(task.id, task);
@@ -216,6 +222,7 @@ export class AiArchitect {
     const terminal = { ...event, receipt };
     this.event(task, terminal); this.recordExecution(receipt); task.response?.end();
     this.tasks.delete(task.id);
+    task.releaseRateLimit?.();
     task.onTerminal?.(terminal);
   }
   cancel(task, reason = 'Cancelled') {
@@ -228,19 +235,22 @@ export class AiArchitect {
     // Local browser access: no CORS and reject requests from another origin.
     const origin = req.headers.origin;
     const sameOrigin = `http://${req.headers.host}`;
-    const corsHeaders = origin && origin !== sameOrigin && this.allowedOrigins.has(origin)
-      ? { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Headers': 'content-type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Vary': 'Origin' }
+    const extensionEnrollment = req.url === '/ai/workers/enroll'
+      && typeof origin === 'string' && /^(chrome|moz)-extension:\/\/[a-z0-9-]+$/i.test(origin);
+    const originAllowed = this.allowedOrigins.has(origin) || extensionEnrollment;
+    const corsHeaders = origin && origin !== sameOrigin && originAllowed
+      ? { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Headers': 'authorization,content-type', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Vary': 'Origin' }
       : {};
-    if (origin && origin !== sameOrigin && !this.allowedOrigins.has(origin)) { res.writeHead(403); return res.end(); }
+    if (origin && origin !== sameOrigin && !originAllowed) { res.writeHead(403); return res.end(); }
     if (req.method === 'OPTIONS') { res.writeHead(204, corsHeaders); return res.end(); }
     if (req.method === 'GET' && req.url === '/legacy') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders });
       return res.end(await readFile(new URL('./chat.html', import.meta.url)));
     }
-    if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/_next/') || req.url.startsWith('/assets/'))) {
+    if (['GET', 'HEAD'].includes(req.method) && (req.url === '/' || req.url === '/loxi-ai-worker.zip' || req.url.startsWith('/_next/') || req.url.startsWith('/assets/'))) {
       const pathname = new URL(req.url, 'http://localhost').pathname;
       const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
-      if (!/^(index\.html|_next\/static\/[a-zA-Z0-9._/-]+|assets\/[a-zA-Z0-9._/-]+)$/.test(relative)) { res.writeHead(404); return res.end(); }
+      if (!/^(index\.html|loxi-ai-worker\.zip|_next\/static\/[a-zA-Z0-9._/-]+|assets\/[a-zA-Z0-9._/-]+)$/.test(relative)) { res.writeHead(404); return res.end(); }
       try {
         const body = await readFile(new URL(`../../ai-ui/dist/${relative}`, import.meta.url));
         const type = relative.endsWith('.js') ? 'text/javascript; charset=utf-8'
@@ -248,8 +258,11 @@ export class AiArchitect {
           : relative.endsWith('.woff2') ? 'font/woff2'
           : relative.endsWith('.svg') ? 'image/svg+xml'
           : relative.endsWith('.png') ? 'image/png'
+          : relative.endsWith('.zip') ? 'application/zip'
           : 'text/html; charset=utf-8';
-        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': relative === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable', ...corsHeaders });
+        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': relative === 'index.html' ? 'no-store' : 'public, max-age=31536000, immutable',
+          ...(relative.endsWith('.zip') ? { 'Content-Disposition': 'attachment; filename="loxi-ai-worker.zip"' } : {}), ...corsHeaders });
+        if (req.method === 'HEAD') return res.end();
         return res.end(body);
       } catch {
         if (req.url !== '/') { res.writeHead(404); return res.end(); }
@@ -257,12 +270,15 @@ export class AiArchitect {
         return res.end(await readFile(new URL('./chat.html', import.meta.url)));
       }
     }
-    if (req.method === 'GET' && req.url === '/ai/models') {
+    if (req.method === 'GET' && new URL(req.url, 'http://localhost').pathname === '/ai/models') {
+      const url = new URL(req.url, 'http://localhost');
+      const excludedWorkerId = url.searchParams.get('exclude_worker_id');
+      if (excludedWorkerId && !WORKER_ID_PATTERN.test(excludedWorkerId)) throw new Error('Invalid excluded worker id');
       const nodes = await this.getNodes();
       // The browser only needs the aggregate product catalogue. Node ids,
       // Capabilities and worker offers are private scheduler state.
       res.writeHead(200, { 'Content-Type': 'application/json', ...corsHeaders });
-      const catalog = this.catalogFromNodes(nodes);
+      const catalog = this.catalogFromNodes(nodes, excludedWorkerId);
       return res.end(JSON.stringify({ models: catalog.map(model => model.id), catalog }));
     }
     if (req.method === 'GET' && req.url?.startsWith('/ai/executions')) {
@@ -275,29 +291,45 @@ export class AiArchitect {
     if (req.method === 'GET' && req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json', ...corsHeaders }); return res.end(JSON.stringify({ domain: 'ai', orchestrator: 'langgraph', active_tasks: this.tasks.size, active_missions: this.missions.size }));
     }
-    if (req.method !== 'POST' || !['/ai/chat', '/ai/missions'].includes(req.url)) { res.writeHead(404); return res.end(); }
-    let bytes = 0; const chunks = [];
-    for await (const chunk of req) {
-      bytes += chunk.length;
-      if (bytes > 262144) throw new Error('Request exceeds 256 KiB');
-      chunks.push(chunk);
+    if (req.method === 'POST' && ['/ai/sessions', '/ai/workers/enroll'].includes(req.url)) {
+      if (!this.privateKey || !this.publicGridUrl) throw new Error('Public enrollment is not configured');
+      const ip = this.clientIp(req);
+      this.rateLimiter.issue(ip);
+      if (req.url === '/ai/sessions') {
+        const subject = `session:${randomUUID()}`;
+        const token = signAccessToken(this.privateKey, { subject, audience: 'loxi-public-api', role: 'client' });
+        res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders });
+        return res.end(JSON.stringify({ access_token: token, token_type: 'Bearer', expires_in: 3600, pool: 'public', limits: { tasks_per_hour: 10, tasks_per_day_per_ip: 30, concurrent: 2 } }));
+      }
+      const enrollment = await this.readJson(req, 16_384);
+      if (typeof enrollment.worker_id !== 'string' || !WORKER_ID_PATTERN.test(enrollment.worker_id)) throw new Error('Invalid worker id');
+      const token = signAccessToken(this.privateKey, { subject: enrollment.worker_id, audience: 'loxi-grid', role: 'worker' });
+      res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders });
+      return res.end(JSON.stringify({ worker_token: token, worker_id: enrollment.worker_id, grid_url: this.publicGridUrl, expires_in: 3600, pool: 'public' }));
     }
-    const input = JSON.parse(Buffer.concat(chunks));
+    if (req.method !== 'POST' || !['/ai/chat', '/ai/missions'].includes(req.url)) { res.writeHead(404); return res.end(); }
+    const claims = verifyAccessToken(bearerToken(req.headers.authorization), this.publicKey, { audience: 'loxi-public-api', role: 'client' });
+    const input = await this.readJson(req, 65_536);
     if (typeof input.model !== 'string' || !input.model || !Array.isArray(input.messages) || !input.messages.length || input.messages.some(m => !['system','user','assistant'].includes(m.role) || typeof m.content !== 'string')) throw new Error('Invalid text conversation');
+    if (input.exclude_worker_id != null && (typeof input.exclude_worker_id !== 'string' || !WORKER_ID_PATTERN.test(input.exclude_worker_id))) throw new Error('Invalid excluded worker id');
+    if (input.format != null && (typeof input.format !== 'object' || Array.isArray(input.format))) throw new Error('Invalid structured output format');
+    if (input.messages.reduce((total, message) => total + message.content.length, 0) > 16_000) throw new Error('Public conversation exceeds 16,000 characters');
     const limit = input.max_output_tokens ?? 1024;
     if (!Number.isInteger(limit) || limit < 1 || limit > 4096) throw new Error('Output limit must be 1–4096 tokens');
     if (req.url === '/ai/missions') {
       if (limit > 2048) throw new Error('Mission limit is 2048 tokens per model turn');
       if (!['auto', 'tools', 'json'].includes(input.delegation_mode || 'auto')) throw new Error('Invalid delegation mode');
       const nodes = await this.getNodes();
-      const offers = this.offersFromNodes(nodes);
-      const capabilities = [...new Set(nodes.flatMap(node => node.capabilities || []))];
+      const eligibleNodes = nodes.filter(node => node.id !== input.exclude_worker_id);
+      const offers = this.offersFromNodes(eligibleNodes);
+      const capabilities = [...new Set(eligibleNodes.flatMap(node => node.capabilities || []))];
       const availableModels = [...new Set(offers.map(offer => offer.model))];
       const allowedModels = input.allowed_models ?? availableModels;
       if (!Array.isArray(allowedModels) || !allowedModels.length || allowedModels.length > 32
           || allowedModels.some(model => typeof model !== 'string' || !availableModels.includes(model))) throw new Error('Invalid allowed model policy');
       if (input.share_context !== undefined && typeof input.share_context !== 'boolean') throw new Error('Invalid context sharing policy');
       if (this.missions.size >= 8 || this.tasks.size >= 32) throw new Error('Mission queue full');
+      const releaseRateLimit = this.rateLimiter.consume(claims.sub, this.clientIp(req));
       const controller = new AbortController();
       this.missions.add(controller);
       const timer = setTimeout(() => controller.abort(new Error('Mission timed out')), 180_000);
@@ -306,18 +338,24 @@ export class AiArchitect {
       res.on('close', close);
       try {
         await runMission({ architect: this, input: { model: input.model, messages: input.messages, max_output_tokens: limit,
-          delegation_mode: input.delegation_mode || 'auto', allowed_models: allowedModels, share_context: input.share_context !== false }, offers, capabilities,
+          delegation_mode: input.delegation_mode || 'auto', allowed_models: allowedModels, share_context: input.share_context !== false,
+          exclude_worker_id: input.exclude_worker_id }, offers, capabilities,
           signal: controller.signal,
           emit: event => { if (!res.destroyed) res.write(`${JSON.stringify(event)}\n`); },
         });
       } catch { /* runMission emits a terminal status on failure. */ }
-      finally { clearTimeout(timer); this.missions.delete(controller); res.off('close', close); res.end(); }
+      finally { clearTimeout(timer); this.missions.delete(controller); res.off('close', close); releaseRateLimit(); res.end(); }
       return;
     }
-    if (this.tasks.size >= 32) throw new Error('Queue full');
-    const task = { id: randomUUID(), input: { model: input.model, messages: input.messages, max_output_tokens: limit },
-      response: res, done: false, text: '', queuedAt: Date.now() };
+    const releaseRateLimit = this.rateLimiter.consume(claims.sub, this.clientIp(req));
+    if (this.tasks.size >= 32) { releaseRateLimit(); throw new Error('Queue full'); }
+    const task = { id: randomUUID(), input: { model: input.model, messages: input.messages, max_output_tokens: limit,
+      ...(input.format ? { format: input.format } : {}),
+      exclude_worker_id: input.exclude_worker_id },
+      response: res, done: false, text: '', queuedAt: Date.now(), releaseRateLimit };
     task.requirement = chatRequirement(task.id, input.model);
+    if (input.format) task.requirement.required_capabilities.push(`ai.json:${input.model}`);
+    if (input.exclude_worker_id) task.requirement.metadata.push(['exclude_worker_id', input.exclude_worker_id]);
     this.tasks.set(task.id, task);
     res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', ...corsHeaders });
     this.event(task, { type: 'queued' });
@@ -325,6 +363,20 @@ export class AiArchitect {
     res.on('close', () => { if (!task.done) this.cancel(task, 'Client disconnected'); });
     try { send(this.grid, { RequestLease: { domain_id: 'ai', requirement: task.requirement, count: 1 } }); }
     catch (error) { this.finish(task, { type: 'failed', error: error.message }); }
+  }
+  clientIp(req) {
+    const forwarded = req.headers['x-forwarded-for'];
+    return (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.socket.remoteAddress) || 'unknown';
+  }
+  async readJson(req, maxBytes) {
+    let bytes = 0; const chunks = [];
+    for await (const chunk of req) {
+      bytes += chunk.length;
+      if (bytes > maxBytes) throw new Error(`Request exceeds ${Math.floor(maxBytes / 1024)} KiB`);
+      chunks.push(chunk);
+    }
+    try { return JSON.parse(Buffer.concat(chunks)); }
+    catch { throw new Error('Invalid JSON body'); }
   }
   async stop() {
     for (const controller of this.missions) controller.abort();

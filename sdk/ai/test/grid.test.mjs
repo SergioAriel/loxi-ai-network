@@ -12,9 +12,12 @@ import { once } from 'node:events';
 import { AiArchitect, verifyTicket } from '../src/architect.mjs';
 import { AiWorker, connect, send } from '../src/grid.mjs';
 import { MockAdapter } from '../src/index.mjs';
+import { PublicRateLimiter, signAccessToken } from '../src/public-auth.mjs';
 
+const seenChatTasks = [];
 class SlowMock extends MockAdapter {
   async *chat(task, { signal } = {}) {
+    seenChatTasks.push(task);
     await delay(150, undefined, { signal });
     yield* super.chat(task, { signal });
   }
@@ -45,16 +48,48 @@ test('real grid routes, streams, cancels and verifies tickets without models', {
     const exit = once(grid, 'exit'); grid.kill(); await exit; await rm(dir, { recursive: true, force: true });
   });
   const gridUrl = `ws://127.0.0.1:${port}`;
+  const authorityToken = signAccessToken(privateKey, { subject: 'ai', audience: 'loxi-grid', role: 'authority' });
+  const workerToken = id => signAccessToken(privateKey, { subject: id, audience: 'loxi-grid', role: 'worker' });
   let ready = false;
   for (let i = 0; i < 100; i++) {
     try { const ws = await connect(gridUrl); ws.close(); ready = true; break; } catch { await delay(30); }
   }
   assert.ok(ready, 'orchestrator started');
-  architect = await new AiArchitect({ gridUrl, publicKey, port: 0, timeoutMs: 2000, recordsPath: join(dir, 'executions.ndjson') }).start();
-  for (let i = 0; i < 2; i++) workers.push(await new AiWorker({ id: `mock-${i}`, gridUrl, adapter: new SlowMock() }).start());
+  architect = await new AiArchitect({ gridUrl, gridToken: authorityToken, privateKey, publicKey, publicGridUrl: gridUrl,
+    rateLimiter: new PublicRateLimiter({ sessionTasksPerHour: 100, ipTasksPerDay: 100, enrollmentsPerHour: 100 }),
+    port: 0, timeoutMs: 2000, recordsPath: join(dir, 'executions.ndjson') }).start();
+  for (let i = 0; i < 2; i++) {
+    const id = `mock-${i}`;
+    workers.push(await new AiWorker({ id, gridUrl, authToken: workerToken(id), adapter: new SlowMock() }).start());
+  }
   await delay(50);
   const url = `http://127.0.0.1:${architect.port}`;
-  const chat = (body = input, signal, route = '/ai/chat') => fetch(`${url}${route}`,  { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
+  const session = await fetch(`${url}/ai/sessions`, { method: 'POST' }).then(response => response.json());
+  const chat = (body = input, signal, route = '/ai/chat') => fetch(`${url}${route}`,  { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify(body), signal });
+
+  await t.test('public HTTP tasks and grid registration require signed identities', async () => {
+    const unauthorized = await fetch(`${url}/ai/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
+    assert.equal(unauthorized.status, 401);
+    const socket = await connect(gridUrl);
+    const reply = once(socket, 'message');
+    send(socket, { RegisterNode: { id: 'unauthorized', ram_mb: 1024, vram_mb: 0, thread_count: 1,
+      is_webgpu_enabled: false, capabilities: ['ai.chat'], affinity_hashes: [], verified_capacity: 0, owner_id: null } });
+    assert.match(JSON.parse((await reply)[0]).Error, /Authentication required/);
+    socket.close();
+  });
+
+  await t.test('browser extension can enroll without a pre-shared secret', async () => {
+    const response = await fetch(`${url}/ai/workers/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'chrome-extension://abcdefghijklmnop' },
+      body: JSON.stringify({ worker_id: 'public-test-worker' }),
+    });
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get('access-control-allow-origin'), 'chrome-extension://abcdefghijklmnop');
+    const enrollment = await response.json();
+    assert.equal(enrollment.grid_url, gridUrl);
+    assert.equal(enrollment.worker_id, 'public-test-worker');
+  });
 
   await t.test('public catalogue exposes models without leaking scheduler topology', async () => {
     const catalogue = await fetch(`${url}/ai/models`).then(response => response.json());
@@ -63,6 +98,10 @@ test('real grid routes, streams, cancels and verifies tickets without models', {
     ] });
     assert.equal(JSON.stringify(catalogue).includes('mock-0'), false);
     assert.equal(JSON.stringify(catalogue).includes('worker_id'), false);
+    const external = await fetch(`${url}/ai/models?exclude_worker_id=mock-0`).then(response => response.json());
+    assert.deepEqual(external.catalog, [
+      { id: 'mock-local', providers: 1, available: 1, tools: true, structured: true },
+    ]);
   });
 
   await t.test('two concurrent requests use different providers and complete', async () => {
@@ -73,9 +112,20 @@ test('real grid routes, streams, cancels and verifies tickets without models', {
       assert.equal(result.at(-1).type, 'completed');
     }
   });
+  await t.test('remote execution excludes the current computers worker', async () => {
+    const result = await events(await chat({ ...input, exclude_worker_id: 'mock-0' }));
+    assert.equal(result.find(event => event.type === 'assigned').worker_id, 'mock-1');
+  });
+  await t.test('public structured chat forwards its JSON schema to the worker', async () => {
+    const format = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
+    const before = seenChatTasks.length;
+    const result = await events(await chat({ ...input, format }));
+    assert.equal(result.at(-1).type, 'completed');
+    assert.deepEqual(seenChatTasks.slice(before).at(-1).format, format);
+  });
   await t.test('execution receipts persist timing, usage and executor without prompts', async () => {
     const { executions } = await fetch(`${url}/ai/executions`).then(response => response.json());
-    assert.equal(executions.length, 2);
+    assert.equal(executions.length, 4);
     assert.ok(executions.every(record => record.worker_id && record.duration_ms >= 0));
     assert.ok(executions.every(record => !Object.hasOwn(record, 'messages') && !Object.hasOwn(record, 'prompt')));
   });
@@ -84,7 +134,7 @@ test('real grid routes, streams, cancels and verifies tickets without models', {
       async capabilities() { return ['web.fetch']; },
       async *chat(task) { yield { type: 'completed', text: `Fetched ${task.url}` }; },
     };
-    const webWorker = await new AiWorker({ id: 'web-worker', gridUrl, adapter: webAdapter, requiredCapability: 'web.fetch' }).start();
+    const webWorker = await new AiWorker({ id: 'web-worker', gridUrl, authToken: workerToken('web-worker'), adapter: webAdapter, requiredCapability: 'web.fetch' }).start();
     workers.push(webWorker);
     await delay(50);
     const result = await architect.executeWebFetch({ url: 'https://example.com/' });
@@ -98,7 +148,7 @@ test('real grid routes, streams, cancels and verifies tickets without models', {
       async capabilities() { return ['web.search']; },
       async *chat(task) { yield { type: 'completed', text: JSON.stringify({ query: task.query, results: [] }) }; },
     };
-    const searchWorker = await new AiWorker({ id: 'search-worker', gridUrl, adapter: searchAdapter, requiredCapability: 'web.search' }).start();
+    const searchWorker = await new AiWorker({ id: 'search-worker', gridUrl, authToken: workerToken('search-worker'), adapter: searchAdapter, requiredCapability: 'web.search' }).start();
     workers.push(searchWorker);
     await delay(50);
     const result = await architect.executeWebSearch({ query: 'Loxi' });

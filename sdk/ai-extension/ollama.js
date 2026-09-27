@@ -64,6 +64,35 @@ export class OllamaAdapter {
     return models;
   }
 
+  async runningModels({ signal } = {}) {
+    const response = await fetch(`${this.baseUrl}/api/ps`, {
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!response.ok) throw new Error(`Running model discovery failed: HTTP ${response.status}`);
+    const data = await response.json();
+    return (data.models || []).map(model => ({
+      name: model.name || model.model,
+      size: model.size ?? null,
+      sizeVram: model.size_vram ?? null,
+      expiresAt: model.expires_at ?? null,
+      contextLength: model.context_length ?? null,
+    }));
+  }
+
+  async setLoaded(modelId, loaded, { signal } = {}) {
+    const models = await this.models({ signal });
+    if (!models.some(model => model.name === modelId)) throw new Error('El modelo solicitado no está instalado en Ollama');
+    const response = await fetch(`${this.baseUrl}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
+      body: JSON.stringify({ model: modelId, prompt: '', stream: false, keep_alive: loaded ? -1 : 0 }),
+    });
+    if (!response.ok) throw new Error(`${loaded ? 'Model load' : 'Model unload'} failed: HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    await response.json();
+    return this.runningModels({ signal });
+  }
+
   async capabilities(options) {
     const models = await this.models(options);
     return models.length ? ['ai.chat', ...models.flatMap(({ name, tools }) => [`ai.model:${name}`, `ai.json:${name}`, ...(tools ? [`ai.tools:${name}`] : [])])] : [];
@@ -92,7 +121,9 @@ export class OllamaAdapter {
           stream: true,
           think: false,
           options: { num_predict: task.max_output_tokens ?? 128, temperature: task.tools || task.format ? 0 : 0.2 },
-          keep_alive: '1m',
+          // Loaded models remain resident until the user explicitly releases
+          // them from the web UI (or Ollama evicts them under resource pressure).
+          keep_alive: -1,
         }),
       });
       if (!response.ok) throw new Error(`Inference failed: HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);

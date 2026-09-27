@@ -24,6 +24,18 @@ pub struct TicketClaims {
     pub iss: String, // Issuer (Orchestrator)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessClaims {
+    pub sub: String,
+    pub aud: String,
+    pub role: String,
+    pub pool: String,
+    pub exp: usize,
+    pub iat: usize,
+    pub iss: String,
+    pub jti: String,
+}
+
 pub struct KeyManager {
     pub encoding_key: EncodingKey,
     #[allow(dead_code)]
@@ -90,6 +102,20 @@ impl KeyManager {
         decode::<TicketClaims>(token, &decoding_key, &validation)
             .map(|d| d.claims)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn verify_access_token(&self, token: &str) -> Result<AccessClaims, String> {
+        if self.public_key_pem.is_empty() {
+            return Err("No public key configured".to_string());
+        }
+        let decoding_key =
+            DecodingKey::from_rsa_pem(self.public_key_pem.as_bytes()).map_err(|e| e.to_string())?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&["loxi-grid"]);
+        validation.set_issuer(&["loxi-architect-v1"]);
+        decode::<AccessClaims>(token, &decoding_key, &validation)
+            .map(|data| data.claims)
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]

@@ -4,16 +4,21 @@
   "private": true,
   "workspaces": [
     "sdk/ai",
-    "sdk/ai-ui"
+    "sdk/ai-ui",
+    "sdk/ai-extension"
   ],
   "scripts": {
     "build": "npm run build --workspace @loxi/ai-ui",
+    "build:extension": "npm run build --workspace @loxi/ai-extension",
     "build:grid": "cargo build --manifest-path protocol/Cargo.toml -p loxi-orchestrator",
     "test": "npm run test:rust && npm run test:ai",
     "test:rust": "cargo test --manifest-path protocol/Cargo.toml",
     "test:ai": "npm run build:grid && npm test --workspace @loxi/ai-worker && npm run test:extension",
-    "test:extension": "node --test sdk/ai-extension/test/*.test.mjs",
-    "start": "bash scripts/ai-local.sh --ollama",
+    "test:extension": "npm run build:extension && node --test sdk/ai-extension/test/*.test.mjs",
+    "package:extension": "npm run build:extension && bash scripts/package-extension.sh",
+    "start": "bash scripts/ai-local.sh --architect-only",
+    "start:architect": "bash scripts/ai-local.sh --architect-only",
+    "start:standalone-worker": "bash scripts/ai-local.sh --ollama",
     "start:mock": "bash scripts/ai-local.sh --mock"
   }
 }

@@ -3,11 +3,12 @@ import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 
-export async function connect(url) {
+export async function connect(url, { authToken } = {}) {
   const socket = new WebSocket(url, { maxPayload: 1_048_576, handshakeTimeout: 10_000 });
   await once(socket, 'open');
   // Keep errors observed after the initial handshake.
   socket.on('error', () => {});
+  if (authToken) send(socket, { Authenticate: { token: authToken } });
   return socket;
 }
 export function send(socket, message) {
@@ -16,11 +17,11 @@ export function send(socket, message) {
 }
 
 export class AiWorker {
-  constructor({ id, adapter, gridUrl, requiredCapability = 'ai.chat' }) { Object.assign(this, { id, adapter, gridUrl, requiredCapability }); }
+  constructor({ id, adapter, gridUrl, authToken, requiredCapability = 'ai.chat' }) { Object.assign(this, { id, adapter, gridUrl, authToken, requiredCapability }); }
   async start() {
     const capabilities = await this.adapter.capabilities();
     if (!capabilities.includes(this.requiredCapability)) throw new Error(`Worker does not offer ${this.requiredCapability}`);
-    this.socket = await connect(this.gridUrl);
+    this.socket = await connect(this.gridUrl, { authToken: this.authToken });
     this.socket.on('message', data => {
       try {
         const msg = JSON.parse(data);

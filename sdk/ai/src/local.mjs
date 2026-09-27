@@ -8,6 +8,7 @@ import { AiWorker, connect } from './grid.mjs';
 import { MockAdapter, OllamaAdapter } from './index.mjs';
 import { McpFetchAdapter } from '../web/mcp-fetch.mjs';
 import { WebSearchAdapter } from '../web/web-search.mjs';
+import { signAccessToken } from './public-auth.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const local = resolve(root, 'sdk/ai/.local');
@@ -33,7 +34,16 @@ const loopback = advertiseHost === '127.0.0.1' || advertiseHost === 'localhost';
 const bindAddress = process.env.LOXI_BIND_ADDRESS || (loopback ? '127.0.0.1' : '0.0.0.0');
 const listenHost = process.env.LOXI_AI_LISTEN || (loopback ? '127.0.0.1' : '0.0.0.0');
 const gridUrl = `ws://127.0.0.1:${port}`;
+const publicBaseUrl = (process.env.LOXI_AI_PUBLIC_BASE_URL || '').replace(/\/$/, '');
+const publicWsBase = publicBaseUrl.replace(/^http/, 'ws');
+const publicGridUrl = process.env.LOXI_AI_PUBLIC_GRID_URL || (publicWsBase ? `${publicWsBase}/ai/grid` : gridUrl);
+const publicDataUrl = process.env.LOXI_AI_PUBLIC_DATA_URL || (publicWsBase ? `${publicWsBase}/ai/data` : `ws://${advertiseHost}:${process.env.LOXI_AI_PORT || 8090}/ai/data`);
+const authorityToken = signAccessToken(privateKey, { subject: 'ai', audience: 'loxi-grid', role: 'authority' });
+const workerToken = id => signAccessToken(privateKey, { subject: id, audience: 'loxi-grid', role: 'worker', ttlSeconds: 86_400 });
 const real = process.argv.includes('--ollama');
+const mock = process.argv.includes('--mock');
+const architectOnly = process.argv.includes('--architect-only');
+if ([real, mock, architectOnly].filter(Boolean).length !== 1) throw new Error('Choose exactly one runtime mode: --architect-only, --ollama or --mock');
 const children = [], workers = [];
 let architect;
 async function stop() {
@@ -61,7 +71,8 @@ try {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   if (!connected) throw new Error('Orchestrator did not start');
-  architect = await new AiArchitect({ gridUrl, publicKey, port: Number(process.env.LOXI_AI_PORT || 8090), host: listenHost,
+  architect = await new AiArchitect({ gridUrl, gridToken: authorityToken, privateKey, publicKey, publicGridUrl, publicDataUrl,
+    port: Number(process.env.LOXI_AI_PORT || 8090), host: listenHost,
     advertiseHost, recordsPath: resolve(local, 'executions.ndjson') }).start();
   if (real) {
     const adapter = new OllamaAdapter({ timeoutMs: 90_000 });
@@ -74,18 +85,23 @@ try {
     }
     const models = await adapter.models();
     if (!models.length) throw new Error('No local chat models installed. Install one in Ollama or use --mock.');
-    workers.push(await new AiWorker({ id: 'ai-local', adapter, gridUrl }).start());
+    workers.push(await new AiWorker({ id: 'ai-local', adapter, gridUrl, authToken: workerToken('ai-local') }).start());
     architect.modelNames = models.map(m => m.name);
     console.log('Local models:', models.map(m => m.name).join(', '));
-  } else {
-    for (let i = 1; i <= 2; i++) workers.push(await new AiWorker({ id: `ai-mock-${i}`, adapter: new MockAdapter(), gridUrl }).start());
+  } else if (mock) {
+    for (let i = 1; i <= 2; i++) {
+      const id = `ai-mock-${i}`;
+      workers.push(await new AiWorker({ id, adapter: new MockAdapter(), gridUrl, authToken: workerToken(id) }).start());
+    }
     architect.modelNames = ['mock-local'];
     console.log('Two mock providers connected; model: mock-local');
+  } else {
+    console.log('Architect-only mode: waiting for authenticated public workers');
   }
   if (process.env.LOXI_WEB_FETCH !== '0') {
     const webAdapter = new McpFetchAdapter();
     try {
-      workers.push(await new AiWorker({ id: 'web-local', adapter: webAdapter, gridUrl, requiredCapability: 'web.fetch' }).start());
+      workers.push(await new AiWorker({ id: 'web-local', adapter: webAdapter, gridUrl, authToken: workerToken('web-local'), requiredCapability: 'web.fetch' }).start());
       console.log('Web worker connected: web.fetch via MCP Fetch');
     } catch (error) {
       await webAdapter.close();
@@ -95,13 +111,13 @@ try {
   if (process.env.LOXI_WEB_SEARCH !== '0') {
     const searchAdapter = new WebSearchAdapter();
     try {
-      workers.push(await new AiWorker({ id: 'search-local', adapter: searchAdapter, gridUrl, requiredCapability: 'web.search' }).start());
+      workers.push(await new AiWorker({ id: 'search-local', adapter: searchAdapter, gridUrl, authToken: workerToken('search-local'), requiredCapability: 'web.search' }).start());
       console.log('Search worker connected: web.search via DuckDuckGo');
     } catch (error) {
       console.warn(`Search worker unavailable: ${error.message}`);
     }
   }
-  console.log(`Chat ready: http://${advertiseHost}:${architect.port}`);
+  console.log(`Chat ready: ${publicBaseUrl || `http://${advertiseHost}:${architect.port}`}`);
 } catch (error) {
   console.error(error.message); await stop(); process.exitCode = 1;
 }
